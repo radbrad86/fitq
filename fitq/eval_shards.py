@@ -61,6 +61,19 @@ TN_ARRAY_SPECS: tuple[tuple[str, Any], ...] = (
     ("nll_q", np.float64),
 )
 
+FLIP_ARRAY_SPECS: tuple[tuple[str, Any], ...] = (
+    ("doc_idx", np.int32),
+    ("pos", np.int32),
+    ("hc_threshold", np.float32),
+    ("teacher_p1", np.float64),
+    ("teacher_margin", np.float64),
+    ("quant_margin", np.float64),
+    ("kl", np.float64),
+    ("rev_kl", np.float64),
+    ("teacher_top1", np.int64),
+    ("quant_top1", np.int64),
+)
+
 _FLOAT_ARRAY_KEYS = frozenset({"kl", "rev_kl", "nll_o", "nll_q", "top1_prob"})
 
 
@@ -424,6 +437,17 @@ def pack_pass_result(
         arrays[f"{prefix}_tn_pos_idx"] = tn_pos_i
         for key, dt in TN_ARRAY_SPECS:
             arrays[f"{prefix}_tn_{key}"] = np.asarray(tn_scored[key][tn_loc_r, tn_loc_p], dtype=dt)
+
+    if "flips" in pass_res and isinstance(pass_res["flips"], list):
+        flips_list = pass_res["flips"]
+        meta["collect_flips"] = True
+        meta["n_flips"] = len(flips_list)
+        for key, dt in FLIP_ARRAY_SPECS:
+            if key == "doc_idx":
+                vals = [int(rec["doc_idx"]) + int(r0) for rec in flips_list]
+            else:
+                vals = [rec[key] for rec in flips_list]
+            arrays[f"{prefix}_flip_{key}"] = np.asarray(vals, dtype=dt)
     return meta, arrays
 
 
@@ -668,15 +692,50 @@ def _reconstruct_pass_from_shards(
     # Collect per-pass metadata consistent across active shards
     tensors_applied = a8_matrices = 0
     skipped_tables: list[str] = []
-    for meta, _arrs in shards:
-        if str(meta["passes"][pass_key]["status"]) == "ok":
+    any_collect_flips = any(bool(pm.get("collect_flips", False)) for pm in p_metas)
+    merged_flips: list[dict[str, Any]] | None = [] if any_collect_flips else None
+    for s_idx, ((meta, arrs), pm) in enumerate(zip(shards, p_metas)):
+        if str(pm["status"]) == "ok":
             tensors_applied = int(meta["tensors_applied"])
             a8_matrices = int(meta["a8_matrices"])
+            if merged_flips is not None and bool(pm.get("collect_flips", False)):
+                n_fl = int(pm.get("n_flips", 0))
+                if n_fl > 0:
+                    owned_set = set(int(r) for r in pm["orig_row_indices"])
+                    cols_fl: dict[str, np.ndarray] = {}
+                    for key, dt in FLIP_ARRAY_SPECS:
+                        akey = f"{prefix}_flip_{key}"
+                        if akey not in arrs:
+                            raise EvalError(f"Eval shard {s_idx} {pass_key} missing flip array {akey!r}")
+                        vec = np.asarray(arrs[akey], dtype=dt).reshape(-1)
+                        if vec.size != n_fl:
+                            raise EvalError(
+                                f"Eval shard {s_idx} {pass_key} flip array {akey!r} length {vec.size} != {n_fl}"
+                            )
+                        cols_fl[key] = vec
+                    doc_arr = cols_fl["doc_idx"]
+                    if not set(int(x) for x in doc_arr.tolist()).issubset(owned_set):
+                        raise EvalError(
+                            f"Eval shard {s_idx} {pass_key} emitted flip doc_idx outside its assigned slice"
+                        )
+                    for j in range(n_fl):
+                        merged_flips.append({
+                            "doc_idx": int(cols_fl["doc_idx"][j]),
+                            "pos": int(cols_fl["pos"][j]),
+                            "hc_threshold": float(cols_fl["hc_threshold"][j]),
+                            "teacher_p1": float(cols_fl["teacher_p1"][j]),
+                            "teacher_margin": float(cols_fl["teacher_margin"][j]),
+                            "quant_margin": float(cols_fl["quant_margin"][j]),
+                            "kl": float(cols_fl["kl"][j]),
+                            "rev_kl": float(cols_fl["rev_kl"][j]),
+                            "teacher_top1": int(cols_fl["teacher_top1"][j]),
+                            "quant_top1": int(cols_fl["quant_top1"][j]),
+                        })
         for st_name in meta.get("skipped_tables") or ():
             if st_name not in skipped_tables:
                 skipped_tables.append(str(st_name))
 
-    return {
+    out_pass: dict[str, Any] = {
         "scored": scored,
         "score_mask_np": score_mask_np,
         "tn_scored": tn_scored,
@@ -687,7 +746,11 @@ def _reconstruct_pass_from_shards(
         "a8_matrices": a8_matrices,
         "skipped_tables": skipped_tables,
         "row_lens": row_lens_full,
-    }, False
+    }
+    if merged_flips is not None:
+        merged_flips.sort(key=lambda rec: (rec["doc_idx"], rec["pos"]))
+        out_pass["flips"] = merged_flips
+    return out_pass, False
 
 
 def merge_shard_payloads(
@@ -873,6 +936,7 @@ def run_sharded_eval(
     shard_tmp_dir: str | Path | None = None,
     worker_device_env_fn: Callable[[str], tuple[str, dict[str, str]]] | None = None,
     query_free_vram_fn: Callable[[list[str]], int] | None = None,
+    collect_flips: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any] | None, list[str], bool, int, int] | None:
     """Orchestrate multi-GPU sharded ``fitq eval`` across ``gpu_ids`` in a cleaned temp dir.
 
@@ -987,6 +1051,7 @@ def run_sharded_eval(
         "num_shards": m_spawn,
         "pass1": pass1_plan,
         "pass2": pass2_plan,
+        **({"collect_flips": True} if collect_flips else {}),
     }
 
     if not quiet:
@@ -1121,6 +1186,7 @@ def run_eval_shard_worker(
 
     p1_plan = plan_meta["pass1"]
     p2_plan = plan_meta.get("pass2") if plan_meta.get("dual_pass") else None
+    collect_flips = bool(plan_meta.get("collect_flips", False))
     ids_1 = plan_tensors["ids_1"]
     score_mask_1 = plan_tensors["score_mask_1"]
     ids_2 = plan_tensors.get("ids_2") if p2_plan is not None else None
@@ -1153,16 +1219,21 @@ def run_eval_shard_worker(
             "score_tokens_mode": str(p_plan["score_tokens_mode"]),
             "unpacked_single_doc": bool(p_plan["unpacked_single_doc"]),
             "row_lengths": row_lens_s,
+            "row_categories": _slice_optional_list(p_plan.get("row_categories"), r0, r1),
+            "row_sub_domains": _slice_optional_list(p_plan.get("row_sub_domains"), r0, r1),
         }
         loc_noise = [int(g) - r0 for g in p_plan["global_noise_idx"] if r0 <= int(g) < r1]
         base_pname = p_plan.get("pass_name")
         pname_tag = f"{base_pname}:shard{k}/{m}" if base_pname else f"shard{k}/{m}"
         try:
             pass_extra = {}
-            if "num_shards" in inspect.signature(run_pass_fn).parameters:
+            run_pass_params = inspect.signature(run_pass_fn).parameters
+            if "num_shards" in run_pass_params:
                 pass_extra["num_shards"] = m
-            if "sim_tp" in inspect.signature(run_pass_fn).parameters:
+            if "sim_tp" in run_pass_params:
                 pass_extra["sim_tp"] = int(sim_tp)
+            if collect_flips and "collect_flips" in run_pass_params:
+                pass_extra["collect_flips"] = True
             res = run_pass_fn(
                 arch,
                 hx,
@@ -1224,6 +1295,8 @@ def run_eval_shard_worker(
                     "score_tokens_mode": str(p_plan["score_tokens_mode"]),
                     "unpacked_single_doc": bool(p_plan["unpacked_single_doc"]),
                     "row_lengths": row_lens_s,
+                    "row_categories": _slice_optional_list(p_plan.get("row_categories"), r0, r1),
+                    "row_sub_domains": _slice_optional_list(p_plan.get("row_sub_domains"), r0, r1),
                 }
                 loc_noise = [int(g) - r0 for g in p_plan["global_noise_idx"] if r0 <= int(g) < r1]
                 base_pname = p_plan.get("pass_name")
@@ -1250,10 +1323,13 @@ def run_eval_shard_worker(
                 idx_p2 = len(fused_specs)
                 fused_specs.append(_make_spec(p2_plan, ids_2, score_mask_2, r0_2, r1_2, allow_oom=True))
             passes_extra = {}
-            if "num_shards" in inspect.signature(run_passes_fn).parameters:
+            run_passes_params = inspect.signature(run_passes_fn).parameters
+            if "num_shards" in run_passes_params:
                 passes_extra["num_shards"] = m
-            if "sim_tp" in inspect.signature(run_passes_fn).parameters:
+            if "sim_tp" in run_passes_params:
                 passes_extra["sim_tp"] = int(sim_tp)
+            if collect_flips and "collect_flips" in run_passes_params:
+                passes_extra["collect_flips"] = True
             fused_res = run_passes_fn(
                 arch, hx, lin_names,
                 pass_specs=fused_specs,

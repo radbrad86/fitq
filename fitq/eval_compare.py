@@ -503,6 +503,70 @@ def _summarize_metric_pair(
     return {"pooled": pooled, "macro": macro}
 
 
+def _compare_hc_flips_pair(b_obj: Any, c_obj: Any) -> dict[str, Any] | None:
+    if not isinstance(b_obj, dict) or not isinstance(c_obj, dict):
+        return None
+    bf, cf = b_obj.get("hc_flips"), c_obj.get("hc_flips")
+    bt, ct = b_obj.get("hc_total"), c_obj.get("hc_total")
+    if not (_is_finite_nonneg(bf) and _is_finite_nonneg(cf) and _is_finite_nonneg(bt) and _is_finite_nonneg(ct)):
+        return None
+    bf_i, cf_i, bt_i, ct_i = int(bf), int(cf), int(bt), int(ct)
+    br = float(b_obj["hc_flip_rate"]) if _is_finite_nonneg(b_obj.get("hc_flip_rate")) else (bf_i / bt_i if bt_i > 0 else 0.0)
+    cr = float(c_obj["hc_flip_rate"]) if _is_finite_nonneg(c_obj.get("hc_flip_rate")) else (cf_i / ct_i if ct_i > 0 else 0.0)
+    out: dict[str, Any] = {
+        "base_flips": bf_i,
+        "cand_flips": cf_i,
+        "delta_flips": cf_i - bf_i,
+        "delta_flips_pct": _safe_delta_pct(float(bf_i), float(cf_i)),
+        "base_total": bt_i,
+        "cand_total": ct_i,
+        "base_rate": br,
+        "cand_rate": cr,
+        "delta_rate": cr - br,
+        "delta_rate_pct": _safe_delta_pct(br, cr),
+    }
+    b_thr = b_obj.get("hc_threshold")
+    if _is_finite_nonneg(b_thr):
+        out["hc_threshold"] = float(b_thr)
+    return out
+
+
+def _compare_tail_kl_pair(b_obj: Any, c_obj: Any) -> dict[str, Any] | None:
+    if not isinstance(b_obj, dict) or not isinstance(c_obj, dict):
+        return None
+    out: dict[str, Any] = {}
+    for key in ("kl_p99", "kl_max", "rev_kl_p99", "rev_kl_max"):
+        bv, cv = b_obj.get(key), c_obj.get(key)
+        if _is_finite_nonneg(bv) and _is_finite_nonneg(cv):
+            bf, cf = float(bv), float(cv)
+            out[key] = {
+                "base": bf,
+                "cand": cf,
+                "delta": cf - bf,
+                "delta_pct": _safe_delta_pct(bf, cf),
+                "ratio": _safe_ratio(bf, cf),
+            }
+    return out if out else None
+
+
+def _lookup_group_metrics(
+    group_map: Any,
+    key: str,
+    *,
+    canonicalize: bool = False,
+) -> dict[str, Any] | None:
+    if not isinstance(group_map, dict):
+        return None
+    direct = group_map.get(key)
+    if isinstance(direct, dict):
+        return direct
+    if canonicalize:
+        for raw_k, raw_v in group_map.items():
+            if isinstance(raw_k, str) and isinstance(raw_v, dict) and canonical_compare_domain(raw_k) == key:
+                return raw_v
+    return None
+
+
 def _summarize_group_breakdown(
     labels: list[str | None],
     tokens: np.ndarray,
@@ -630,12 +694,30 @@ def compare_eval_reports(
                 }
             }
 
+    # High-confidence flips and tail KL deltas (from report metrics when present in both)
+    bm_top = base.get("metrics") if isinstance(base.get("metrics"), dict) else None
+    cm_top = cand.get("metrics") if isinstance(cand.get("metrics"), dict) else None
+    hc_flips_report = _compare_hc_flips_pair(bm_top, cm_top)
+    tail_kl_report = _compare_tail_kl_pair(bm_top, cm_top)
+
     # Per-domain and per-sub-domain breakdowns
     by_domain: dict[str, dict[str, Any]] | None = None
     if all(d is not None for d in domains):
         by_domain = _summarize_group_breakdown(
             domains, tokens, b_kl, c_kl, b_rkl, c_rkl, n_boot=int(n_boot), seed=int(seed)
         )
+        b_dom_src = base.get("by_domain")
+        c_dom_src = cand.get("by_domain")
+        if isinstance(b_dom_src, dict) and isinstance(c_dom_src, dict):
+            for dom_k, dom_entry in by_domain.items():
+                b_dm = _lookup_group_metrics(b_dom_src, dom_k, canonicalize=domain_alias_mapped)
+                c_dm = _lookup_group_metrics(c_dom_src, dom_k, canonicalize=domain_alias_mapped)
+                dm_flips = _compare_hc_flips_pair(b_dm, c_dm)
+                if dm_flips is not None:
+                    dom_entry["hc_flips"] = dm_flips
+                dm_tail = _compare_tail_kl_pair(b_dm, c_dm)
+                if dm_tail is not None:
+                    dom_entry["tail_kl"] = dm_tail
     by_sub_domain: dict[str, dict[str, Any]] | None = None
     if any(sd is not None for sd in sub_domains):
         by_sub_domain = _summarize_group_breakdown(
@@ -649,6 +731,18 @@ def compare_eval_reports(
             seed=int(seed),
             parent_domains=domains,
         )
+        b_sd_src = base.get("by_sub_domain")
+        c_sd_src = cand.get("by_sub_domain")
+        if isinstance(b_sd_src, dict) and isinstance(c_sd_src, dict):
+            for sd_k, sd_entry in by_sub_domain.items():
+                b_sdm = _lookup_group_metrics(b_sd_src, sd_k)
+                c_sdm = _lookup_group_metrics(c_sd_src, sd_k)
+                sd_flips = _compare_hc_flips_pair(b_sdm, c_sdm)
+                if sd_flips is not None:
+                    sd_entry["hc_flips"] = sd_flips
+                sd_tail = _compare_tail_kl_pair(b_sdm, c_sdm)
+                if sd_tail is not None:
+                    sd_entry["tail_kl"] = sd_tail
 
     report: dict[str, Any] = {
         "format": "fitq-eval-compare/1",
@@ -675,11 +769,143 @@ def compare_eval_reports(
         report["domain_alias_mapped"] = True
     if rev_kl_report is not None:
         report["rev_kl"] = rev_kl_report
+    if tail_kl_report is not None:
+        report["tail_kl"] = tail_kl_report
+    if hc_flips_report is not None:
+        report["hc_flips"] = hc_flips_report
     if by_domain is not None:
         report["by_domain"] = by_domain
     if by_sub_domain is not None:
         report["by_sub_domain"] = by_sub_domain
     return report
+
+
+_FLIP_POS_BUCKETS: tuple[tuple[str, int, int], ...] = (
+    ("0-2K", 0, 2048),
+    ("2K-4K", 2048, 4096),
+    ("4K-8K", 4096, 8192),
+    ("8K-16K", 8192, 16384),
+    ("16K+", 16384, 1 << 60),
+)
+
+
+def _flip_pos_bucket(pos: int) -> str:
+    for label, lo, hi in _FLIP_POS_BUCKETS:
+        if lo <= pos < hi:
+            return label
+    return "16K+"
+
+
+def _load_flips_jsonl(path: Path, label: str) -> dict[tuple[int, int], dict[str, Any]]:
+    if not path.is_file():
+        raise EvalCompareError(f"{label} flips JSONL file not found: {path}")
+    out: dict[tuple[int, int], dict[str, Any]] = {}
+    try:
+        raw_lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise EvalCompareError(f"Failed to read {label} flips JSONL ({path}): {exc}") from None
+    for ln_no, ln in enumerate(raw_lines, start=1):
+        s = ln.strip()
+        if not s:
+            continue
+        try:
+            rec = json.loads(s)
+        except Exception as exc:
+            raise EvalCompareError(f"Failed to parse {label} flips JSONL line {ln_no} ({path}): {exc}") from None
+        if not isinstance(rec, dict) or "doc_idx" not in rec or "pos" not in rec:
+            raise EvalCompareError(f"{label} flips JSONL line {ln_no} missing 'doc_idx' or 'pos'")
+        key = (int(rec["doc_idx"]), int(rec["pos"]))
+        out[key] = rec
+    return out
+
+
+def compare_flip_dumps(
+    base_flips_path: str | Path,
+    cand_flips_path: str | Path,
+) -> dict[str, Any]:
+    """Join two ``fitq eval --dump-flips`` JSONL files on ``(doc_idx, pos)`` and report flip lifecycle."""
+    b_map = _load_flips_jsonl(Path(base_flips_path), "base")
+    c_map = _load_flips_jsonl(Path(cand_flips_path), "cand")
+
+    b_keys = set(b_map.keys())
+    c_keys = set(c_map.keys())
+    resolved_keys = b_keys - c_keys
+    persisted_keys = b_keys & c_keys
+    introduced_keys = c_keys - b_keys
+
+    margin_deltas: list[float] = []
+    kl_deltas: list[float] = []
+    for k in sorted(persisted_keys):
+        br, cr = b_map[k], c_map[k]
+        bm, cm = br.get("quant_margin"), cr.get("quant_margin")
+        if isinstance(bm, (int, float)) and isinstance(cm, (int, float)) and not isinstance(bm, bool) and not isinstance(cm, bool):
+            if math.isfinite(float(bm)) and math.isfinite(float(cm)):
+                margin_deltas.append(float(cm) - float(bm))
+        bk, ck = br.get("kl"), cr.get("kl")
+        if isinstance(bk, (int, float)) and isinstance(ck, (int, float)) and not isinstance(bk, bool) and not isinstance(ck, bool):
+            if math.isfinite(float(bk)) and math.isfinite(float(ck)):
+                kl_deltas.append(float(ck) - float(bk))
+
+    def _rec_dom(rec: dict[str, Any]) -> str:
+        d = canonical_compare_domain(rec.get("domain"))
+        return d if d else "unknown"
+
+    by_domain: dict[str, dict[str, int]] = {}
+    by_position: dict[str, dict[str, int]] = {}
+
+    def _bump(bucket_map: dict[str, dict[str, int]], key_name: str, field: str) -> None:
+        ent = bucket_map.setdefault(
+            key_name, {"base": 0, "cand": 0, "resolved": 0, "persisted": 0, "introduced": 0, "net_delta": 0}
+        )
+        ent[field] += 1
+
+    for k in resolved_keys:
+        rec = b_map[k]
+        dom = _rec_dom(rec)
+        pb = _flip_pos_bucket(k[1])
+        _bump(by_domain, dom, "base")
+        _bump(by_domain, dom, "resolved")
+        _bump(by_position, pb, "base")
+        _bump(by_position, pb, "resolved")
+
+    for k in persisted_keys:
+        rec = b_map[k]
+        dom = _rec_dom(rec)
+        pb = _flip_pos_bucket(k[1])
+        _bump(by_domain, dom, "base")
+        _bump(by_domain, dom, "cand")
+        _bump(by_domain, dom, "persisted")
+        _bump(by_position, pb, "base")
+        _bump(by_position, pb, "cand")
+        _bump(by_position, pb, "persisted")
+
+    for k in introduced_keys:
+        rec = c_map[k]
+        dom = _rec_dom(rec)
+        pb = _flip_pos_bucket(k[1])
+        _bump(by_domain, dom, "cand")
+        _bump(by_domain, dom, "introduced")
+        _bump(by_position, pb, "cand")
+        _bump(by_position, pb, "introduced")
+
+    for ent in by_domain.values():
+        ent["net_delta"] = ent["cand"] - ent["base"]
+    for ent in by_position.values():
+        ent["net_delta"] = ent["cand"] - ent["base"]
+
+    ordered_pos = {lbl: by_position[lbl] for lbl, _, _ in _FLIP_POS_BUCKETS if lbl in by_position}
+    return {
+        "base_count": len(b_keys),
+        "cand_count": len(c_keys),
+        "net_delta": len(c_keys) - len(b_keys),
+        "resolved_flips": len(resolved_keys),
+        "persisted_flips": len(persisted_keys),
+        "introduced_flips": len(introduced_keys),
+        "persisted_mean_margin_delta": (float(np.mean(margin_deltas)) if margin_deltas else None),
+        "persisted_mean_kl_delta": (float(np.mean(kl_deltas)) if kl_deltas else None),
+        "by_domain": {k: by_domain[k] for k in sorted(by_domain)},
+        "by_position": ordered_pos,
+    }
 
 
 def _fmt_pct(v: float | None) -> str:
@@ -731,6 +957,31 @@ def format_compare_report(r: dict[str, Any]) -> str:
                 f"dRevKL={_fmt_pct(rm['delta_pct'])} ({_fmt_ratio(rm['ratio'])})  "
                 f"95% CI {_fmt_ci_pct(rm.get('delta_pct_ci95'))}"
             )
+    tail = r.get("tail_kl")
+    if isinstance(tail, dict):
+        if isinstance(tail.get("kl_p99"), dict):
+            t99 = tail["kl_p99"]
+            lines.append(
+                f"  Tail KL p99:  {t99['base']:.6f} -> {t99['cand']:.6f}  "
+                f"dKL={_fmt_pct(t99['delta_pct'])} ({_fmt_ratio(t99['ratio'])})"
+            )
+        if isinstance(tail.get("kl_max"), dict):
+            tmax = tail["kl_max"]
+            lines.append(
+                f"  Tail KL max:  {tmax['base']:.6f} -> {tmax['cand']:.6f}  "
+                f"dKL={_fmt_pct(tmax['delta_pct'])} ({_fmt_ratio(tmax['ratio'])})"
+            )
+    hcf = r.get("hc_flips")
+    if isinstance(hcf, dict):
+        thr_s = f" [p>={hcf['hc_threshold']:.2f}]" if isinstance(hcf.get("hc_threshold"), (int, float)) else ""
+        d_fl = int(hcf["delta_flips"])
+        d_pp = float(hcf["delta_rate"]) * 100.0
+        lines.append(
+            f"  HC Flips:     {int(hcf['base_flips'])} -> {int(hcf['cand_flips'])} "
+            f"({d_fl:+d}, {_fmt_pct(hcf.get('delta_flips_pct'))})  "
+            f"rate={float(hcf['base_rate']) * 100.0:.4f}% -> {float(hcf['cand_rate']) * 100.0:.4f}% "
+            f"({d_pp:+.4f}pp){thr_s}"
+        )
     lines.extend([
         f"  Wilcoxon:     W={w['statistic']:.1f}, p={w['p_value']:.4g} "
         f"(two-sided {w['method']}, n_nonzero={w['n_nonzero']})",
@@ -740,70 +991,73 @@ def format_compare_report(r: dict[str, Any]) -> str:
         f"median_ratio={_fmt_ratio(docs['paired_median_ratio'])}",
     ])
 
+    def _fmt_hc_cell(entry: dict[str, Any]) -> str:
+        hf_d = entry.get("hc_flips")
+        if not isinstance(hf_d, dict):
+            return "-"
+        return f"{int(hf_d['base_flips'])}->{int(hf_d['cand_flips'])} ({int(hf_d['delta_flips']):+d})"
+
     by_dom = r.get("by_domain")
     if isinstance(by_dom, dict) and by_dom:
         has_dom_rev = any(isinstance(v.get("rev_kl"), dict) for v in by_dom.values())
+        has_dom_hc = any(isinstance(v.get("hc_flips"), dict) for v in by_dom.values())
         lines.append("-" * 78)
         lines.append("  By Domain:")
+        hdr = f"  {'Domain':<13s} {'Docs':>4s} {'Base KL':>9s} {'Cand KL':>9s} {'dKL%':>8s} {'Macro dKL%':>10s}"
         if has_dom_rev:
-            lines.append(
-                f"  {'Domain':<13s} {'Docs':>4s} {'Base KL':>9s} {'Cand KL':>9s} "
-                f"{'dKL%':>8s} {'Macro dKL%':>10s} {'dRevKL%':>8s} {'Win/Loss':>9s}"
-            )
-        else:
-            lines.append(
-                f"  {'Domain':<13s} {'Docs':>4s} {'Base KL':>9s} {'Cand KL':>9s} "
-                f"{'dKL%':>8s} {'Macro dKL%':>10s} {'Win/Loss':>9s}"
-            )
+            hdr += f" {'dRevKL%':>8s}"
+        hdr += f" {'Win/Loss':>9s}"
+        if has_dom_hc:
+            hdr += f" {'HC Flips':>14s}"
+        lines.append(hdr)
         for dom, dm in by_dom.items():
             dp = dm["pooled"]
             dmac = dm["macro"]
             wl = f"{dm['improved']}/{dm['regressed']}"
+            row_s = (
+                f"  {dom:<13s} {dm['doc_count']:>4d} {dp['base_mean']:>9.5f} {dp['cand_mean']:>9.5f} "
+                f"{_fmt_pct(dp['delta_pct']):>8s} {_fmt_pct(dmac['delta_pct']):>10s}"
+            )
             if has_dom_rev:
                 dr = dm.get("rev_kl", {}).get("pooled", {}).get("delta_pct") if isinstance(dm.get("rev_kl"), dict) else None
-                lines.append(
-                    f"  {dom:<13s} {dm['doc_count']:>4d} {dp['base_mean']:>9.5f} {dp['cand_mean']:>9.5f} "
-                    f"{_fmt_pct(dp['delta_pct']):>8s} {_fmt_pct(dmac['delta_pct']):>10s} "
-                    f"{_fmt_pct(dr):>8s} {wl:>9s}"
-                )
-            else:
-                lines.append(
-                    f"  {dom:<13s} {dm['doc_count']:>4d} {dp['base_mean']:>9.5f} {dp['cand_mean']:>9.5f} "
-                    f"{_fmt_pct(dp['delta_pct']):>8s} {_fmt_pct(dmac['delta_pct']):>10s} {wl:>9s}"
-                )
+                row_s += f" {_fmt_pct(dr):>8s}"
+            row_s += f" {wl:>9s}"
+            if has_dom_hc:
+                row_s += f" {_fmt_hc_cell(dm):>14s}"
+            lines.append(row_s)
 
     by_sub = r.get("by_sub_domain")
     if isinstance(by_sub, dict) and by_sub:
         has_sub_rev = any(isinstance(v.get("rev_kl"), dict) for v in by_sub.values())
+        has_sub_hc = any(isinstance(v.get("hc_flips"), dict) for v in by_sub.values())
         lines.append("-" * 78)
         lines.append("  By Sub-Domain:")
+        hdr = (
+            f"  {'Sub-Domain':<22s} {'Domain':<12s} {'Docs':>4s} {'Base KL':>9s} {'Cand KL':>9s} "
+            f"{'dKL%':>8s} {'Macro dKL%':>10s}"
+        )
         if has_sub_rev:
-            lines.append(
-                f"  {'Sub-Domain':<22s} {'Domain':<12s} {'Docs':>4s} {'Base KL':>9s} {'Cand KL':>9s} "
-                f"{'dKL%':>8s} {'Macro dKL%':>10s} {'dRevKL%':>8s} {'Win/Loss':>9s}"
-            )
-        else:
-            lines.append(
-                f"  {'Sub-Domain':<22s} {'Domain':<12s} {'Docs':>4s} {'Base KL':>9s} {'Cand KL':>9s} "
-                f"{'dKL%':>8s} {'Macro dKL%':>10s} {'Win/Loss':>9s}"
-            )
+            hdr += f" {'dRevKL%':>8s}"
+        hdr += f" {'Win/Loss':>9s}"
+        if has_sub_hc:
+            hdr += f" {'HC Flips':>14s}"
+        lines.append(hdr)
         for sd, sm in by_sub.items():
             sp = sm["pooled"]
             smac = sm["macro"]
             dom_s = str(sm.get("domain", "-"))
             wl = f"{sm['improved']}/{sm['regressed']}"
+            row_s = (
+                f"  {sd:<22s} {dom_s:<12s} {sm['doc_count']:>4d} {sp['base_mean']:>9.5f} {sp['cand_mean']:>9.5f} "
+                f"{_fmt_pct(sp['delta_pct']):>8s} {_fmt_pct(smac['delta_pct']):>10s}"
+            )
             if has_sub_rev:
                 dr = sm.get("rev_kl", {}).get("pooled", {}).get("delta_pct") if isinstance(sm.get("rev_kl"), dict) else None
-                lines.append(
-                    f"  {sd:<22s} {dom_s:<12s} {sm['doc_count']:>4d} {sp['base_mean']:>9.5f} {sp['cand_mean']:>9.5f} "
-                    f"{_fmt_pct(sp['delta_pct']):>8s} {_fmt_pct(smac['delta_pct']):>10s} "
-                    f"{_fmt_pct(dr):>8s} {wl:>9s}"
-                )
-            else:
-                lines.append(
-                    f"  {sd:<22s} {dom_s:<12s} {sm['doc_count']:>4d} {sp['base_mean']:>9.5f} {sp['cand_mean']:>9.5f} "
-                    f"{_fmt_pct(sp['delta_pct']):>8s} {_fmt_pct(smac['delta_pct']):>10s} {wl:>9s}"
-                )
+                row_s += f" {_fmt_pct(dr):>8s}"
+            row_s += f" {wl:>9s}"
+            if has_sub_hc:
+                row_s += f" {_fmt_hc_cell(sm):>14s}"
+            lines.append(row_s)
 
     worst = r.get("worst_regressed") or []
     lines.append("-" * 78)
@@ -825,6 +1079,38 @@ def format_compare_report(r: dict[str, Any]) -> str:
             )
     else:
         lines.append("  Worst Regressed Docs: (none — 0 regressed docs)")
+
+    flc = r.get("flip_lifecycle")
+    if isinstance(flc, dict):
+        lines.append("-" * 78)
+        m_del = flc.get("persisted_mean_margin_delta")
+        m_s = f"  persisted_dMargin={m_del:+.4f}" if isinstance(m_del, (int, float)) and math.isfinite(m_del) else ""
+        lines.append(
+            f"  Flip Lifecycle:  base={int(flc['base_count'])} -> cand={int(flc['cand_count'])} "
+            f"(net={int(flc['net_delta']):+d}) | resolved={int(flc['resolved_flips'])} "
+            f"persisted={int(flc['persisted_flips'])} introduced={int(flc['introduced_flips'])}{m_s}"
+        )
+        fl_dom = flc.get("by_domain")
+        if isinstance(fl_dom, dict) and fl_dom:
+            lines.append(
+                f"    {'Domain':<14s} {'Base':>5s} {'Cand':>5s} {'Resolved':>8s} {'Persist':>7s} {'Intro':>6s} {'Net':>5s}"
+            )
+            for dk, dv in fl_dom.items():
+                lines.append(
+                    f"    {dk:<14s} {dv['base']:>5d} {dv['cand']:>5d} {dv['resolved']:>8d} "
+                    f"{dv['persisted']:>7d} {dv['introduced']:>6d} {dv['net_delta']:>+5d}"
+                )
+        fl_pos = flc.get("by_position")
+        if isinstance(fl_pos, dict) and fl_pos:
+            lines.append(
+                f"    {'Pos Bucket':<14s} {'Base':>5s} {'Cand':>5s} {'Resolved':>8s} {'Persist':>7s} {'Intro':>6s} {'Net':>5s}"
+            )
+            for pk, pv in fl_pos.items():
+                lines.append(
+                    f"    {pk:<14s} {pv['base']:>5d} {pv['cand']:>5d} {pv['resolved']:>8d} "
+                    f"{pv['persisted']:>7d} {pv['introduced']:>6d} {pv['net_delta']:>+5d}"
+                )
+
     lines.append("=" * 78)
     return "\n".join(lines)
 
@@ -861,6 +1147,18 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Deterministic RNG seed for paired bootstrap (default: {DEFAULT_BOOTSTRAP_SEED})",
     )
     p.add_argument(
+        "--flips-base",
+        default=None,
+        metavar="BASE_FLIPS.jsonl",
+        help="Optional baseline fitq eval --dump-flips JSONL for paired flip lifecycle diff",
+    )
+    p.add_argument(
+        "--flips-cand",
+        default=None,
+        metavar="CAND_FLIPS.jsonl",
+        help="Optional candidate fitq eval --dump-flips JSONL for paired flip lifecycle diff",
+    )
+    p.add_argument(
         "--json-out",
         default=None,
         metavar="REPORT.json",
@@ -889,6 +1187,10 @@ def main(argv: list[str] | None = None) -> int:
             n_boot=a.bootstrap,
             seed=a.seed,
         )
+        if (a.flips_base is None) != (a.flips_cand is None):
+            raise EvalCompareError("--flips-base and --flips-cand must be supplied together")
+        if a.flips_base is not None and a.flips_cand is not None:
+            report["flip_lifecycle"] = compare_flip_dumps(a.flips_base, a.flips_cand)
     except (EvalCompareError, OSError, ValueError) as e:
         print(f"fitq eval-compare: error: {e}", file=sys.stderr)
         return 2

@@ -551,6 +551,64 @@ def _summarize_domain_macro(dom_map: dict[str, dict[str, Any]]) -> dict[str, Any
     return out
 
 
+def _row_hc_thresholds(n_rows: int, text_info: dict[str, Any] | None) -> list[float]:
+    """Return per-row high-confidence flip thresholds (0.70 for ``code_*`` sub-domains, else 0.90)."""
+    raw_sds = text_info.get("row_sub_domains") if isinstance(text_info, dict) else None
+    if isinstance(raw_sds, list) and len(raw_sds) == n_rows:
+        return [hc_threshold_for_sub_domain(sd) for sd in raw_sds]
+    return [DEFAULT_HC_THRESHOLD] * n_rows
+
+
+def _finalize_and_write_flips(
+    dump_path: Path,
+    r1: dict[str, Any],
+    r2: dict[str, Any] | None,
+    text_info_1: dict[str, Any],
+    text_info_2: dict[str, Any] | None,
+) -> int:
+    """Attach domain/sub_domain metadata, sort by ``(doc_idx, pos)``, and write flips JSONL atomically."""
+    n1 = int(r1["score_mask_np"].shape[0])
+    records: list[dict[str, Any]] = []
+
+    def _collect(pass_res: dict[str, Any], ti: dict[str, Any], row_offset: int) -> None:
+        raw_flips = pass_res.get("flips")
+        if not isinstance(raw_flips, list):
+            return
+        cats = ti.get("row_categories")
+        sds = ti.get("row_sub_domains")
+        for rec in raw_flips:
+            loc_r = int(rec["doc_idx"])
+            dom = str(cats[loc_r]) if (isinstance(cats, list) and 0 <= loc_r < len(cats) and cats[loc_r] is not None) else None
+            sd = str(sds[loc_r]) if (isinstance(sds, list) and 0 <= loc_r < len(sds) and sds[loc_r] is not None) else None
+            records.append({
+                "doc_idx": row_offset + loc_r,
+                "domain": dom,
+                "sub_domain": sd,
+                "pos": int(rec["pos"]),
+                "hc_threshold": float(rec["hc_threshold"]),
+                "teacher_p1": float(rec["teacher_p1"]),
+                "teacher_margin": float(rec["teacher_margin"]),
+                "quant_margin": float(rec["quant_margin"]),
+                "kl": float(rec["kl"]),
+                "rev_kl": float(rec["rev_kl"]) if rec.get("rev_kl") is not None else None,
+                "teacher_top1": int(rec["teacher_top1"]),
+                "quant_top1": int(rec["quant_top1"]),
+            })
+
+    _collect(r1, text_info_1, 0)
+    if r2 is not None and text_info_2 is not None:
+        _collect(r2, text_info_2, n1)
+
+    records.sort(key=lambda x: (x["doc_idx"], x["pos"]))
+    dump_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dump_path.with_name(dump_path.name + ".tmp")
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        for rec in records:
+            fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+    os.replace(tmp_path, dump_path)
+    return len(records)
+
+
 def _score_logit_pair(
     arch,
     h_ref: torch.Tensor,
@@ -568,6 +626,9 @@ def _score_logit_pair(
     cmp_head_u: RHT | None = None,
     return_top1_prob: bool = False,
     err_label: str = "logit evaluation",
+    collect_flips: bool = False,
+    row_hc_thresholds: list[float] | None = None,
+    flip_records_out: list[dict[str, Any]] | None = None,
 ) -> dict[str, np.ndarray]:
     """Stream final-norm + head logits and return 2D per-token metric arrays for a ``(ref, cmp)`` hidden pair."""
     n_rows, s_len = int(ids.shape[0]), int(ids.shape[1])
@@ -603,6 +664,23 @@ def _score_logit_pair(
         total_b = int(ref_act.shape[0])
         cols: dict[str, list[torch.Tensor]] = {k: [] for k in out}
         b_ok = torch.tensor(True, device=dev)
+        want_flips = bool(collect_flips and flip_records_out is not None)
+        thr_act: torch.Tensor | None = None
+        active_idx_cpu: np.ndarray | None = None
+        if want_flips:
+            row_thrs = (
+                row_hc_thresholds[r0:r1]
+                if (row_hc_thresholds is not None and len(row_hc_thresholds) >= r1)
+                else [DEFAULT_HC_THRESHOLD] * (r1 - r0)
+            )
+            thr_2d = (
+                torch.tensor(row_thrs, dtype=torch.float32, device=dev)
+                .unsqueeze(1)
+                .expand(r1 - r0, b_pred)
+                .reshape(-1)
+            )
+            thr_act = thr_2d.index_select(0, active_idx.to(device=dev))
+            active_idx_cpu = active_idx.detach().cpu().numpy()
         for c0 in range(0, total_b, logit_chunk):
             c1 = min(total_b, c0 + logit_chunk)
             ol = arch.logits(ref_act[c0:c1], ref_head).float()
@@ -611,7 +689,9 @@ def _score_logit_pair(
                 ql = arch.logits(a_h * sc_h, cmp_head).float()
             else:
                 ql = arch.logits(cmp_act[c0:c1], cmp_head).float()
-            res = _compute_logit_tensors(ol, ql, tgt_act[c0:c1], return_top1_prob=return_top1_prob)
+            res = _compute_logit_tensors(
+                ol, ql, tgt_act[c0:c1], return_top1_prob=(return_top1_prob or want_flips)
+            )
             kt, rkt, t1, t5, hm, hf, no, nq, cok = res[:9]
             for k_arr, ten in (
                 ("kl", kt), ("rev_kl", rkt), ("top1", t1), ("top5", t5),
@@ -620,6 +700,48 @@ def _score_logit_pair(
                 cols[k_arr].append(ten)
             if return_top1_prob:
                 cols["top1_prob"].append(res[9])
+            if want_flips and thr_act is not None and active_idx_cpu is not None and flip_records_out is not None:
+                p1_c = res[9]
+                thr_c = thr_act[c0:c1]
+                flip_mask_c = (p1_c >= thr_c) & (~t1)
+                nz = torch.nonzero(flip_mask_c, as_tuple=False).squeeze(-1)
+                if nz.numel() > 0:
+                    ol_f = ol.index_select(0, nz)
+                    ql_f = ql.index_select(0, nz)
+                    k2 = min(2, int(ol_f.shape[-1]))
+                    t_top2_v, t_top2_i = torch.topk(ol_f, k=k2, dim=-1)
+                    t_y1 = t_top2_i[:, 0]
+                    t_y2 = t_top2_i[:, 1] if k2 >= 2 else t_y1
+                    t_margin = (t_top2_v[:, 0] - t_top2_v[:, 1]) if k2 >= 2 else torch.zeros_like(t_top2_v[:, 0])
+                    q_z1 = ql_f.gather(-1, t_y1.unsqueeze(-1)).squeeze(-1)
+                    q_z2 = ql_f.gather(-1, t_y2.unsqueeze(-1)).squeeze(-1)
+                    q_margin = q_z1 - q_z2
+                    q_y1 = ql_f.argmax(dim=-1)
+                    nz_cpu = nz.detach().cpu().tolist()
+                    p1_cpu = p1_c.index_select(0, nz).detach().cpu().tolist()
+                    thr_cpu = thr_c.index_select(0, nz).detach().cpu().tolist()
+                    tm_cpu = t_margin.detach().cpu().tolist()
+                    qm_cpu = q_margin.detach().cpu().tolist()
+                    kl_cpu = kt.index_select(0, nz).detach().cpu().tolist()
+                    rkl_cpu = rkt.index_select(0, nz).detach().cpu().tolist()
+                    ty1_cpu = t_y1.detach().cpu().tolist()
+                    qy1_cpu = q_y1.detach().cpu().tolist()
+                    for idx_k, loc_j in enumerate(nz_cpu):
+                        flat_i = int(active_idx_cpu[c0 + int(loc_j)])
+                        loc_r = r0 + (flat_i // b_pred)
+                        pos_i = flat_i % b_pred
+                        flip_records_out.append({
+                            "doc_idx": int(loc_r),
+                            "pos": int(pos_i),
+                            "hc_threshold": float(thr_cpu[idx_k]),
+                            "teacher_p1": float(p1_cpu[idx_k]),
+                            "teacher_margin": float(tm_cpu[idx_k]),
+                            "quant_margin": float(qm_cpu[idx_k]),
+                            "kl": float(kl_cpu[idx_k]),
+                            "rev_kl": float(rkl_cpu[idx_k]),
+                            "teacher_top1": int(ty1_cpu[idx_k]),
+                            "quant_top1": int(qy1_cpu[idx_k]),
+                        })
             b_ok = b_ok & cok
         if not bool(b_ok.item()):
             raise EvalError(f"Non-finite or invalid negative KL divergence encountered in {err_label}")
@@ -696,6 +818,7 @@ def _run_eval_passes(
     quiet: bool = False,
     release_untied_embed: bool = False,
     num_shards: int = 1,
+    collect_flips: bool = False,
 ) -> list[dict[str, Any] | None]:
     """Run one or more streaming evaluation passes (e.g. 4K + 16K) in a single fused layer loop.
 
@@ -1017,11 +1140,14 @@ def _run_eval_passes(
                 score_mask_np = ps["score_mask"].cpu().numpy().astype(np.bool_)
                 if not bool(score_mask_np.any()):
                     raise EvalError("Zero scored tokens evaluated")
+                flips_p: list[dict[str, Any]] | None = [] if collect_flips else None
+                row_thrs_p = _row_hc_thresholds(int(ps["ids"].shape[0]), ps["text_info"]) if collect_flips else None
                 scored = _score_logit_pair(
                     arch, ps["orig_h"], ps["quant_h"], ps["ids"], ps["score_mask"], score_mask_np,
                     orig_head, quant_head,
                     eff_bs=ps["eff_bs"], logit_chunk=logit_chunk, dev=dev, row_lens=ps["row_lens"],
                     cmp_head_u=head_u, return_top1_prob=True, err_label="logit evaluation",
+                    collect_flips=collect_flips, row_hc_thresholds=row_thrs_p, flip_records_out=flips_p,
                 )
                 tn_scored: dict[str, np.ndarray] | None = None
                 tn_mask_np: np.ndarray | None = None
@@ -1037,7 +1163,7 @@ def _run_eval_passes(
                             eff_bs=ps["eff_bs"], logit_chunk=logit_chunk, dev=dev, row_lens=ps["noise_row_lens"],
                             err_label="teacher noise-floor evaluation",
                         )
-                results.append({
+                res_entry: dict[str, Any] = {
                     "scored": scored,
                     "score_mask_np": score_mask_np,
                     "tn_scored": tn_scored,
@@ -1048,7 +1174,11 @@ def _run_eval_passes(
                     "a8_matrices": a8_matrices,
                     "skipped_tables": list(skipped_tables),
                     "row_lens": ps["row_lens"],
-                })
+                }
+                if flips_p is not None:
+                    flips_p.sort(key=lambda rec: (rec["doc_idx"], rec["pos"]))
+                    res_entry["flips"] = flips_p
+                results.append(res_entry)
             except torch.cuda.OutOfMemoryError:
                 if not ps["allow_oom"]:
                     raise
@@ -1097,6 +1227,7 @@ def _run_eval_pass(
     noise_idx_override: list[int] | None = None,
     release_untied_embed: bool = False,
     num_shards: int = 1,
+    collect_flips: bool = False,
 ) -> dict[str, Any]:
     """Run one full streaming evaluation pass (embeddings -> decoder trunk -> logits) on ``ids``."""
     out = _run_eval_passes(
@@ -1118,6 +1249,7 @@ def _run_eval_pass(
         orig_name=orig_name, quant_name=quant_name, dev_str=dev_str, quiet=quiet,
         release_untied_embed=release_untied_embed,
         num_shards=num_shards,
+        collect_flips=collect_flips,
     )[0]
     assert out is not None
     return out
@@ -1432,6 +1564,7 @@ def evaluate_checkpoint(
     teacher_noise_rows: int = DEFAULT_TEACHER_NOISE_ROWS,
     quiet: bool = False,
     shard_tmp_dir: str | Path | None = None,
+    dump_flips: str | Path | None = None,
 ) -> dict:
     """Run layer-by-layer streaming evaluation of ``quant_model`` vs. ``orig_model``."""
     t0 = time.time()
@@ -1615,6 +1748,7 @@ def evaluate_checkpoint(
             f"Skipped {skipped_na_2} chat document(s) in 16K pass whose prompt exceeded {pass2_seq_cap} tokens."
         )
 
+    want_dump_flips = dump_flips is not None
     if len(gpu_ids) >= 2:
         sharded = _run_sharded_eval(
             gpu_ids=gpu_ids,
@@ -1641,6 +1775,7 @@ def evaluate_checkpoint(
             extract_row_lens_fn=_extract_row_lens,
             quiet=quiet,
             shard_tmp_dir=shard_tmp_dir,
+            collect_flips=want_dump_flips,
         )
         if sharded is not None:
             r1_s, r2_s, merge_warns, in_sample_s, layers_eval_s, eff_shards = sharded
@@ -1651,6 +1786,8 @@ def evaluate_checkpoint(
                     "WARNING: evaluation text hash matches the checkpoint's calibration text (results are in-sample, not held-out).",
                     file=sys.stderr,
                 )
+            if want_dump_flips and dump_flips is not None:
+                _finalize_and_write_flips(Path(dump_flips), r1_s, r2_s, text_info_1, text_info_2)
             used_gpus = list(gpu_ids[:eff_shards])
             return _build_eval_report(
                 r1=r1_s,
@@ -1736,6 +1873,7 @@ def evaluate_checkpoint(
                 dev=dev, dt=dt, dtype=dtype,
                 orig_name=orig_dir.name, quant_name=quant_path.name, dev_str=dev_str, quiet=quiet,
                 release_untied_embed=True,
+                collect_flips=want_dump_flips,
             )
             r1 = pass_results[0]
             assert r1 is not None
@@ -1743,6 +1881,11 @@ def evaluate_checkpoint(
             if has_p2 and r2 is None:
                 _warn(OOM_PASS2_WARNING)
         else:
+            pass_extra_single = (
+                {"collect_flips": True}
+                if (want_dump_flips and "collect_flips" in inspect.signature(_run_eval_pass).parameters)
+                else {}
+            )
             r1 = _run_eval_pass(
                 arch, hx, lin_names,
                 takes_app=takes_app, schedule=schedule,
@@ -1753,6 +1896,7 @@ def evaluate_checkpoint(
                 teacher_noise_group_key="row_categories",
                 pass_name=("standard_4k" if dual_pass else None),
                 orig_name=orig_dir.name, quant_name=quant_path.name, dev_str=dev_str, quiet=quiet,
+                **pass_extra_single,
             )
             r2 = None
             if has_p2 and ids_2 is not None and score_mask_2 is not None and text_info_2 is not None:
@@ -1767,11 +1911,15 @@ def evaluate_checkpoint(
                         teacher_noise_group_key="row_sub_domains",
                         pass_name="long_16k",
                         orig_name=orig_dir.name, quant_name=quant_path.name, dev_str=dev_str, quiet=quiet,
+                        **pass_extra_single,
                     )
                 except torch.cuda.OutOfMemoryError:
                     free_cuda_mem(dev)
                     _warn(OOM_PASS2_WARNING)
                     r2 = None
+
+    if want_dump_flips and dump_flips is not None:
+        _finalize_and_write_flips(Path(dump_flips), r1, r2, text_info_1, text_info_2)
 
     return _build_eval_report(
         r1=r1,
@@ -1850,6 +1998,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--model-settings", default=None, metavar="FILE", help="Optional explicit model settings JSON path")
     p.add_argument("--trust-remote-code", action="store_true", help="Allow custom HF model/tokenizer code")
     p.add_argument("--out", default=None, metavar="REPORT.json", help="Optional path to write fitq-eval/1 JSON report")
+    p.add_argument("--dump-flips", default=None, metavar="FLIPS.jsonl",
+                   help="Optional path to write per-flip JSONL records for high-confidence argmax flips")
     p.add_argument("--json", action="store_true", help="Print JSON report to stdout instead of formatted table")
     p.add_argument("--_shard", default=None, help=argparse.SUPPRESS)
     p.add_argument("--_shard-plan", default=None, help=argparse.SUPPRESS)
@@ -1928,6 +2078,7 @@ def main(argv: list[str] | None = None) -> int:
             model_settings=a.model_settings, trust_remote_code=a.trust_remote_code,
             teacher_noise=not bool(a.no_teacher_noise), teacher_noise_rows=a.teacher_noise_rows,
             quiet=a.json, shard_tmp_dir=(Path(a.out).parent if a.out else None),
+            dump_flips=a.dump_flips,
         )
     except (EvalError, FileNotFoundError, KeyError, ValueError) as e:
         print(f"fitq eval: error: {e}", file=sys.stderr)
