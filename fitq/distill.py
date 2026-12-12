@@ -2346,76 +2346,159 @@ def run_distill(args: argparse.Namespace) -> dict[str, Any]:
         use_row_focal = eff_kl_beta > 0.0
         loss_kl_wsum = torch.zeros((), device=dev, dtype=torch.float32)
         loss_kl_wtot = torch.zeros((), device=dev, dtype=torch.float32)
-        for c0 in range(0, total_act, chunk):
-            c1 = min(total_act, c0 + chunk)
-            w_c = (c1 - c0) / total_act
-            hc = hf_act[c0:c1]
-            if head_u is not None:
-                a_h, s_h = a8_mod.quantize_activation_a8(hc, head_u)
-                logits_c = F.linear(a_h.to(dt), quant_head).float() * s_h
-            else:
-                logits_c = F.linear(hc.to(dt), quant_head).float()
-            if head_r is not None:
-                logits_c = logits_c * head_r
-            if use_row_focal:
-                if collect_val_stats:
-                    l_wsum, l_wtot, l_fwd, l_rev, t1, kl_tok_c, hcf_c, hct_c = symmetric_topk_tail_kl(
-                        logits_c, ti_act[c0:c1], tl_act[c0:c1], tt_act[c0:c1],
+
+        if use_ckpt and not collect_val_stats:
+            # Checkpoint each 256-token lm_head + KL + margin chunk so PyTorch frees
+            # [chunk, vocab] fp32 logits immediately instead of holding all 16-32 chunks
+            # (~24 GiB on 8K rows with 248K vocab) simultaneously until backward().
+            head_r_arg = head_r if head_r is not None else torch.empty((0,), device=dev, dtype=torch.float32)
+            has_head_r = head_r is not None
+
+            def _logit_chunk_fn(
+                hc_in: torch.Tensor,
+                hr_in: torch.Tensor,
+                qh_in: torch.Tensor,
+                ti_c: torch.Tensor,
+                tl_c: torch.Tensor,
+                tt_c: torch.Tensor,
+            ):
+                if head_u is not None:
+                    a_h, s_h = a8_mod.quantize_activation_a8(hc_in, head_u)
+                    logits_c = F.linear(a_h.to(dt), qh_in).float() * s_h
+                else:
+                    logits_c = F.linear(hc_in.to(dt), qh_in).float()
+                if has_head_r:
+                    logits_c = logits_c * hr_in
+                if use_row_focal:
+                    l_primary, l_wtot, l_fwd_c, l_rev_c, t1_c = symmetric_topk_tail_kl(
+                        logits_c, ti_c, tl_c, tt_c,
                         rev_weight=args.rev_kl_weight,
                         kl_focal_beta=eff_kl_beta,
                         kl_focal_scale=kl_focal_scale,
                         kl_focal_cap=kl_focal_cap,
-                        return_per_token=True,
                         return_focal_sums=True,
+                    )
+                else:
+                    l_primary, l_fwd_c, l_rev_c, t1_c = symmetric_topk_tail_kl(
+                        logits_c, ti_c, tl_c, tt_c,
+                        rev_weight=args.rev_kl_weight,
+                    )
+                    l_wtot = torch.zeros((), device=logits_c.device, dtype=torch.float32)
+                if margin_weight > 0.0:
+                    m_sum_c, m_cnt_c, m_act_c = focal_margin_hinge_loss(
+                        logits_c, ti_c, tl_c,
+                        p_thresh=margin_p_thresh,
+                        gamma=margin_gamma,
+                        danger_margin=margin_danger_margin,
+                        danger_boost=margin_danger_boost,
+                        danger_temp=margin_danger_temp,
+                        reduction="sum",
+                        return_active_count=True,
+                    )
+                else:
+                    m_sum_c = torch.zeros((), device=logits_c.device, dtype=torch.float32)
+                    m_cnt_c, m_act_c = 0, 0
+                cnt_t = torch.tensor([m_cnt_c, m_act_c], device=logits_c.device, dtype=torch.int64)
+                return l_primary, l_wtot, m_sum_c, l_fwd_c.detach(), l_rev_c.detach(), t1_c.detach(), cnt_t
+
+            for c0 in range(0, total_act, chunk):
+                c1 = min(total_act, c0 + chunk)
+                w_c = (c1 - c0) / total_act
+                l_primary, l_wtot, m_sum_c, l_fwd, l_rev, t1, cnt_t = checkpoint(
+                    _logit_chunk_fn,
+                    hf_act[c0:c1],
+                    head_r_arg,
+                    quant_head,
+                    ti_act[c0:c1],
+                    tl_act[c0:c1],
+                    tt_act[c0:c1],
+                    use_reentrant=False,
+                )
+                if use_row_focal:
+                    loss_kl_wsum = loss_kl_wsum + l_primary
+                    loss_kl_wtot = loss_kl_wtot + l_wtot
+                else:
+                    loss_kl = loss_kl + l_primary * w_c
+                m_cnt_c = int(cnt_t[0].item())
+                m_act_c = int(cnt_t[1].item())
+                if margin_weight > 0.0 and m_cnt_c > 0:
+                    loss_margin_sum = loss_margin_sum + m_sum_c
+                    margin_hc_tot += m_cnt_c
+                    margin_active_tot += m_act_c
+                fwd_acc += float(l_fwd.item()) * w_c
+                rev_acc += float(l_rev.item()) * w_c
+                top1_acc += float(t1.item()) * w_c
+        else:
+            for c0 in range(0, total_act, chunk):
+                c1 = min(total_act, c0 + chunk)
+                w_c = (c1 - c0) / total_act
+                hc = hf_act[c0:c1]
+                if head_u is not None:
+                    a_h, s_h = a8_mod.quantize_activation_a8(hc, head_u)
+                    logits_c = F.linear(a_h.to(dt), quant_head).float() * s_h
+                else:
+                    logits_c = F.linear(hc.to(dt), quant_head).float()
+                if head_r is not None:
+                    logits_c = logits_c * head_r
+                if use_row_focal:
+                    if collect_val_stats:
+                        l_wsum, l_wtot, l_fwd, l_rev, t1, kl_tok_c, hcf_c, hct_c = symmetric_topk_tail_kl(
+                            logits_c, ti_act[c0:c1], tl_act[c0:c1], tt_act[c0:c1],
+                            rev_weight=args.rev_kl_weight,
+                            kl_focal_beta=eff_kl_beta,
+                            kl_focal_scale=kl_focal_scale,
+                            kl_focal_cap=kl_focal_cap,
+                            return_per_token=True,
+                            return_focal_sums=True,
+                        )
+                        val_kl_parts.append(kl_tok_c.cpu().numpy())
+                        val_hc_flips += hcf_c
+                        val_hc_total += hct_c
+                    else:
+                        l_wsum, l_wtot, l_fwd, l_rev, t1 = symmetric_topk_tail_kl(
+                            logits_c, ti_act[c0:c1], tl_act[c0:c1], tt_act[c0:c1],
+                            rev_weight=args.rev_kl_weight,
+                            kl_focal_beta=eff_kl_beta,
+                            kl_focal_scale=kl_focal_scale,
+                            kl_focal_cap=kl_focal_cap,
+                            return_focal_sums=True,
+                        )
+                    loss_kl_wsum = loss_kl_wsum + l_wsum
+                    loss_kl_wtot = loss_kl_wtot + l_wtot
+                elif collect_val_stats:
+                    l_sym, l_fwd, l_rev, t1, kl_tok_c, hcf_c, hct_c = symmetric_topk_tail_kl(
+                        logits_c, ti_act[c0:c1], tl_act[c0:c1], tt_act[c0:c1],
+                        rev_weight=args.rev_kl_weight,
+                        return_per_token=True,
                     )
                     val_kl_parts.append(kl_tok_c.cpu().numpy())
                     val_hc_flips += hcf_c
                     val_hc_total += hct_c
+                    loss_kl = loss_kl + l_sym * w_c
                 else:
-                    l_wsum, l_wtot, l_fwd, l_rev, t1 = symmetric_topk_tail_kl(
+                    l_sym, l_fwd, l_rev, t1 = symmetric_topk_tail_kl(
                         logits_c, ti_act[c0:c1], tl_act[c0:c1], tt_act[c0:c1],
                         rev_weight=args.rev_kl_weight,
-                        kl_focal_beta=eff_kl_beta,
-                        kl_focal_scale=kl_focal_scale,
-                        kl_focal_cap=kl_focal_cap,
-                        return_focal_sums=True,
                     )
-                loss_kl_wsum = loss_kl_wsum + l_wsum
-                loss_kl_wtot = loss_kl_wtot + l_wtot
-            elif collect_val_stats:
-                l_sym, l_fwd, l_rev, t1, kl_tok_c, hcf_c, hct_c = symmetric_topk_tail_kl(
-                    logits_c, ti_act[c0:c1], tl_act[c0:c1], tt_act[c0:c1],
-                    rev_weight=args.rev_kl_weight,
-                    return_per_token=True,
-                )
-                val_kl_parts.append(kl_tok_c.cpu().numpy())
-                val_hc_flips += hcf_c
-                val_hc_total += hct_c
-                loss_kl = loss_kl + l_sym * w_c
-            else:
-                l_sym, l_fwd, l_rev, t1 = symmetric_topk_tail_kl(
-                    logits_c, ti_act[c0:c1], tl_act[c0:c1], tt_act[c0:c1],
-                    rev_weight=args.rev_kl_weight,
-                )
-                loss_kl = loss_kl + l_sym * w_c
-            if margin_weight > 0.0 and use_ckpt:
-                m_sum_c, m_cnt_c, m_act_c = focal_margin_hinge_loss(
-                    logits_c, ti_act[c0:c1], tl_act[c0:c1],
-                    p_thresh=margin_p_thresh,
-                    gamma=margin_gamma,
-                    danger_margin=margin_danger_margin,
-                    danger_boost=margin_danger_boost,
-                    danger_temp=margin_danger_temp,
-                    reduction="sum",
-                    return_active_count=True,
-                )
-                if m_cnt_c > 0:
-                    loss_margin_sum = loss_margin_sum + m_sum_c
-                    margin_hc_tot += m_cnt_c
-                    margin_active_tot += m_act_c
-            fwd_acc += float(l_fwd.detach().item()) * w_c
-            rev_acc += float(l_rev.detach().item()) * w_c
-            top1_acc += float(t1.detach().item()) * w_c
+                    loss_kl = loss_kl + l_sym * w_c
+                if margin_weight > 0.0 and use_ckpt:
+                    m_sum_c, m_cnt_c, m_act_c = focal_margin_hinge_loss(
+                        logits_c, ti_act[c0:c1], tl_act[c0:c1],
+                        p_thresh=margin_p_thresh,
+                        gamma=margin_gamma,
+                        danger_margin=margin_danger_margin,
+                        danger_boost=margin_danger_boost,
+                        danger_temp=margin_danger_temp,
+                        reduction="sum",
+                        return_active_count=True,
+                    )
+                    if m_cnt_c > 0:
+                        loss_margin_sum = loss_margin_sum + m_sum_c
+                        margin_hc_tot += m_cnt_c
+                        margin_active_tot += m_act_c
+                fwd_acc += float(l_fwd.detach().item()) * w_c
+                rev_acc += float(l_rev.detach().item()) * w_c
+                top1_acc += float(t1.detach().item()) * w_c
 
         if use_row_focal:
             loss_kl = loss_kl_wsum / loss_kl_wtot.clamp_min(1e-8)
@@ -2533,29 +2616,73 @@ def run_distill(args: argparse.Namespace) -> dict[str, Any]:
             if len(top_k_snaps) > swa_top_k:
                 del top_k_snaps[swa_top_k:]
 
-        # Optional Stage 0 on-corpus hard-row curriculum mining (strictly on train_items only)
+        # Optional Stage 0 on-corpus hard-row curriculum mining (strictly on train_items only, cached on disk)
         train_row_scores: dict[tuple[str, int], dict[str, float | int]] | None = None
         if mine_hard_rows and train_items:
             t_mine = time.time()
-            train_row_scores = {}
-            with torch.no_grad():
-                for gname, ri in train_items:
-                    _, lf_m, _lr_m, _t1_m, _ms_m, xst_m = forward_row(
-                        gname, ri, use_ckpt=False, hid_weight=0.0, collect_val_stats=True
+            w_src_p = resolve_weights_path(src_dir)
+            w_st = w_src_p.stat()
+            mine_key_src = json.dumps(
+                {
+                    "quant": str(w_src_p.resolve()),
+                    "size": int(w_st.st_size),
+                    "mtime_ns": int(w_st.st_mtime_ns),
+                    "teacher": str(teacher_cache.resolve()),
+                    "items": [[g, int(i)] for g, i in train_items],
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            mine_key = hashlib.sha256(mine_key_src.encode("utf-8")).hexdigest()[:12]
+            mine_cache_path = teacher_cache.parent / f"mine_scores_{mine_key}.json"
+            loaded_mine = False
+            if mine_cache_path.is_file():
+                try:
+                    raw_mc = json.loads(mine_cache_path.read_text(encoding="utf-8"))
+                    if isinstance(raw_mc, dict) and len(raw_mc) == len(train_items):
+                        parsed_mc: dict[tuple[str, int], dict[str, float | int]] = {}
+                        for gname, ri in train_items:
+                            rec_m = raw_mc.get(f"{gname}:{ri}")
+                            if isinstance(rec_m, dict):
+                                parsed_mc[(gname, ri)] = {
+                                    "hc_flips": int(rec_m["hc_flips"]),
+                                    "kl_p99": float(rec_m["kl_p99"]),
+                                    "kl_fwd": float(rec_m["kl_fwd"]),
+                                }
+                        if len(parsed_mc) == len(train_items):
+                            train_row_scores = parsed_mc
+                            loaded_mine = True
+                except Exception:
+                    loaded_mine = False
+            if not loaded_mine:
+                train_row_scores = {}
+                with torch.no_grad():
+                    for gname, ri in train_items:
+                        _, lf_m, _lr_m, _t1_m, _ms_m, xst_m = forward_row(
+                            gname, ri, use_ckpt=False, hid_weight=0.0, collect_val_stats=True
+                        )
+                        kt_m = xst_m["kl_tokens"]
+                        p99_m = float(np.percentile(kt_m, 99)) if kt_m.size > 0 else 0.0
+                        train_row_scores[(gname, ri)] = {
+                            "hc_flips": int(xst_m["hc_flips"]),
+                            "kl_p99": p99_m,
+                            "kl_fwd": float(lf_m),
+                        }
+                try:
+                    mine_cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    mine_cache_path.write_text(
+                        json.dumps({f"{g}:{i}": v for (g, i), v in train_row_scores.items()}, indent=2) + "\n",
+                        encoding="utf-8",
                     )
-                    kt_m = xst_m["kl_tokens"]
-                    p99_m = float(np.percentile(kt_m, 99)) if kt_m.size > 0 else 0.0
-                    train_row_scores[(gname, ri)] = {
-                        "hc_flips": int(xst_m["hc_flips"]),
-                        "kl_p99": p99_m,
-                        "kl_fwd": float(lf_m),
-                    }
+                except OSError:
+                    pass
             preview_sched, mine_info = build_curriculum_schedule(
                 train_items, train_row_scores, hard_top_frac=hard_top_frac, hard_oversample=hard_oversample, seed=42
             )
             epoch_len = len(preview_sched)
+            src_tag = "cached" if loaded_mine else f"{time.time() - t_mine:.1f}s"
             print(
-                f"[fitq distill] Stage 0 hard-row mining ({time.time() - t_mine:.1f}s): "
+                f"[fitq distill] Stage 0 hard-row mining ({src_tag}): "
                 f"{mine_info['flip_rows']}/{mine_info['total_train_rows']} train rows had flips "
                 f"(total={mine_info['total_train_flips']}); oversampling top {mine_info['n_hard_selected']} "
                 f"rows x{mine_info['hard_oversample']} -> {epoch_len} rows/epoch",
